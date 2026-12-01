@@ -331,8 +331,8 @@ def selected_metrics_from_params(params: Dict[str, Any]) -> List[str]:
 
 
 # Signal columns are "<feature>_<neuron>" (e.g. "mean_7") or "<neuron>_<feature>"
-# (e.g. "7_mean"), as set by the column_order parameter. Downstream scripts take
-# the same parameter to parse them back, so feature names must not contain "_".
+# (e.g. "7_mean"), as set by the column_order parameter. Downstream scripts and
+# the viewer detect the order on their own.
 COLUMN_ORDERS = ("feature_neuron", "neuron_feature")
 
 

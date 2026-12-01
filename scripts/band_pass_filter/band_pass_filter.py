@@ -4,73 +4,101 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
-from typing import Any, Dict, Iterable, List, Sequence, Set, Tuple
+from collections import Counter
+from typing import Any, Dict, Iterable, List, Sequence, Tuple
 
 
 import numpy as np
 import pandas as pd
 
 
-IGNORED_COLUMNS = {"", "Slice", "frame", "time_s", "time"}
+# Duplicated verbatim in als_filter, band_pass_filter, spike_analysis,
+# pearson_matrix, mutual_information, connectivity_graph and src/viewers.py
+# (select_active copies the metadata part); scripts run in isolated namespaces,
+# so keep the copies in sync.
+#
+# A signal column names a feature (metric) and a neuron number. The order is
+# detected automatically, and these forms are accepted:
+#   mean_7, 7_mean, Mean 7, cell-7, dF_F0_7  separator "_", " " or "-"
+#   Mean(7), Mean[7]                         ImageJ measurements by ROI number
+#   Mean7, IntDen12                          ImageJ/Fiji Multi Measure
+#   7                                        bare neuron number (metric "signal")
+# The feature must hold a non-digit character. When a name reads both ways
+# (e.g. "7_ch_2"), the order used by the rest of the file wins. "." is not a
+# separator, because pandas renames duplicate headers to "Mean.1", "Mean.2".
+# Metric names are matched case-insensitively and reported with their first
+# spelling. Metadata columns (frame, time_s, Slice, "Unnamed: 0", ...) are
+# ignored.
+
+_METADATA_COLUMNS = {"", "slice", "frame", "time", "time_s", "time (s)", "t", "timestamp", "index"}
+_UNNAMED_COLUMN = re.compile(r"unnamed: [0-9]+")
+_FEATURE = r"(.*[^0-9_\s-].*?)"
+_FEATURE_NEURON = re.compile(_FEATURE + r"[_\s-]+([0-9]+)")
+_NEURON_FEATURE = re.compile(r"([0-9]+)[_\s-]+" + _FEATURE)
+_BRACKETED = re.compile(_FEATURE + r"\s*[\(\[]([0-9]+)[\)\]]")
+_NO_SEPARATOR = re.compile(r"([A-Za-z%]+)([0-9]+)")
 
 
-def _is_ignored_column(column: str) -> bool:
-    return column.strip() in IGNORED_COLUMNS
+def _column_name(column) -> str:
+    return str(column).replace(chr(0xFEFF), "").strip()
 
 
-# Signal columns are "<feature>_<neuron>" (e.g. "Mean_7", "dF/F0_7") or
-# "<neuron>_<feature>" (e.g. "7_Mean"), as set by the column_order parameter.
-# The feature name may hold any character except "_", which separates the parts.
-COLUMN_ORDERS = ("feature_neuron", "neuron_feature")
+def _is_metadata_column(column) -> bool:
+    name = _column_name(column).lower()
+    return name in _METADATA_COLUMNS or _UNNAMED_COLUMN.fullmatch(name) is not None
 
 
-def parse_column_order(value: Any) -> str:
-    column_order = str(value or "feature_neuron").strip().lower()
-    if column_order not in COLUMN_ORDERS:
-        raise ValueError(
-            f"column_order must be one of {', '.join(COLUMN_ORDERS)} (got {value})."
-        )
-    return column_order
+def _column_readings(column) -> List[Tuple[str, int, str]]:
+    """Every (metric, neuron, order) reading of a column name; [] if none."""
+    name = _column_name(column)
+    if _is_metadata_column(name):
+        return []
+    if name.isascii() and name.isdigit():
+        return [("signal", int(name), "")]
+    readings = []
+    m = _FEATURE_NEURON.fullmatch(name)
+    if m:
+        readings.append((m.group(1), int(m.group(2)), "feature_neuron"))
+    m = _NEURON_FEATURE.fullmatch(name)
+    if m:
+        readings.append((m.group(2), int(m.group(1)), "neuron_feature"))
+    if not readings:
+        m = _BRACKETED.fullmatch(name) or _NO_SEPARATOR.fullmatch(name)
+        if m:
+            readings.append((m.group(1), int(m.group(2)), "feature_neuron"))
+    return readings
 
 
-def split_metric_and_index(column: str, column_order: str) -> Tuple[str, int]:
-    parts = str(column).strip().split("_")
-    if len(parts) == 2:
-        metric_name, index = parts if column_order == "feature_neuron" else parts[::-1]
-        if metric_name and index.isascii() and index.isdigit():
-            return metric_name, int(index)
+def detect_signal_columns(columns) -> Tuple[Dict[str, Tuple[str, int]], List[str]]:
+    """Split *columns* into signal columns and unrecognised ones.
 
-    expected = "<feature>_<neuron>" if column_order == "feature_neuron" else "<neuron>_<feature>"
-    raise ValueError(f"Column name '{column}' does not match the pattern '{expected}'")
+    Returns ``(signals, skipped)``: ``signals`` maps each signal column to
+    ``(metric, neuron)`` in column order; ``skipped`` lists the columns that are
+    neither signals nor metadata.
+    """
+    readings = {col: _column_readings(col) for col in columns}
+    votes = Counter(r[0][2] for r in readings.values() if len(r) == 1)
+    order = "neuron_feature" if votes["neuron_feature"] > votes["feature_neuron"] else "feature_neuron"
 
-
-def _iter_signal_columns(columns: Iterable[str], column_order: str) -> Tuple[List[str], List[str]]:
-    signal_columns: List[str] = []
-    skipped_columns: List[str] = []
-
-    for col in columns:
-        if _is_ignored_column(col):
+    signals: Dict[str, Tuple[str, int]] = {}
+    skipped: List[str] = []
+    spelling: Dict[str, str] = {}
+    for col, options in readings.items():
+        if not options:
+            if not _is_metadata_column(col):
+                skipped.append(str(col))
             continue
-        try:
-            split_metric_and_index(col, column_order)
-            signal_columns.append(col)
-        except ValueError:
-            skipped_columns.append(col)
-
-    return signal_columns, skipped_columns
+        metric, neuron, _ = next((o for o in options if o[2] == order), options[0])
+        signals[col] = (spelling.setdefault(metric.lower(), metric), neuron)
+    return signals, skipped
 
 
-def get_metrics_and_indices(df: pd.DataFrame, column_order: str) -> Tuple[List[str], List[int]]:
-    metrics: Set[str] = set()
-    indices: Set[int] = set()
-
-    signal_columns, _ = _iter_signal_columns(df.columns, column_order)
-    for col in signal_columns:
-        metric, idx = split_metric_and_index(col, column_order)
-        metrics.add(metric)
-        indices.add(idx)
-
+def get_metrics_and_indices(df: pd.DataFrame) -> Tuple[List[str], List[int]]:
+    signals, _ = detect_signal_columns(df.columns)
+    metrics = {metric for metric, _ in signals.values()}
+    indices = {idx for _, idx in signals.values()}
     return sorted(metrics), sorted(indices)
 
 
@@ -96,21 +124,12 @@ def parse_metrics_param(metrics_param: str | None, available_metrics: Sequence[s
     return [available_by_lower[m.lower()] for m in requested]
 
 
-def build_target_columns(
-    df: pd.DataFrame, selected_metrics: Iterable[str], column_order: str
-) -> List[str]:
+def build_target_columns(df: pd.DataFrame, selected_metrics: Iterable[str]) -> List[str]:
     metric_set = set(selected_metrics)
-    target_cols: List[str] = []
-
-    signal_columns, _ = _iter_signal_columns(df.columns, column_order)
-    for col in signal_columns:
-        metric, _ = split_metric_and_index(col, column_order)
-        if metric in metric_set:
-            target_cols.append(col)
-
+    signals, _ = detect_signal_columns(df.columns)
+    target_cols = [col for col, (metric, _) in signals.items() if metric in metric_set]
     if not target_cols:
         raise ValueError("No columns found for the selected metrics.")
-
     return target_cols
 
 
@@ -173,7 +192,6 @@ def bandpass_filter(
 def main(params: Dict[str, Any]) -> Dict[str, Any]:
     input_csv = os.path.abspath(os.path.normpath(params["input_csv"]))
     output_dir = os.path.abspath(os.path.normpath(params["output_dir"]))
-    column_order = parse_column_order(params.get("column_order"))
 
     fps = float(params.get("fps", 10.0))
     low_cutoff = float(params.get("low_cutoff", 0.1))
@@ -189,7 +207,7 @@ def main(params: Dict[str, Any]) -> Dict[str, Any]:
     print(f"Loading CSV: {input_csv}")
     df = pd.read_csv(input_csv)
     print(f"CSV loaded: {df.shape[0]} rows x {df.shape[1]} columns")
-    signal_columns, skipped_columns = _iter_signal_columns(df.columns, column_order)
+    signal_columns, skipped_columns = detect_signal_columns(df.columns)
     if skipped_columns:
         print(
             "Skipping unsupported columns (no signal pattern): "
@@ -198,9 +216,9 @@ def main(params: Dict[str, Any]) -> Dict[str, Any]:
     if not signal_columns:
         raise ValueError("No signal columns found in the input CSV.")
 
-    available_metrics, _ = get_metrics_and_indices(df, column_order)
+    available_metrics, _ = get_metrics_and_indices(df)
     selected_metrics = parse_metrics_param(params.get("metrics"), available_metrics)
-    target_columns = build_target_columns(df, selected_metrics, column_order)
+    target_columns = build_target_columns(df, selected_metrics)
 
     print(f"Available metrics: {', '.join(available_metrics)}")
     print(f"Selected metrics: {', '.join(selected_metrics)}")
@@ -298,7 +316,6 @@ if __name__ == "__main__":
 
     parser.add_argument("--input_csv", type=str)
     parser.add_argument("--output_dir", type=str)
-    parser.add_argument("--column_order", choices=COLUMN_ORDERS, default="feature_neuron")
     parser.add_argument("--metrics", type=str, default="")
 
     parser.add_argument("--fps", type=float, default=10.0)
@@ -329,7 +346,6 @@ if __name__ == "__main__":
         params = {
             "input_csv": args.input_csv,
             "output_dir": args.output_dir,
-            "column_order": args.column_order,
             "metrics": args.metrics,
             "fps": args.fps,
             "low_cutoff": args.low_cutoff,

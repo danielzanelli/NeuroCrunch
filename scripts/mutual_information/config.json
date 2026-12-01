@@ -16,14 +16,6 @@
       "link": "select_active.active_csv"
     },
     {
-      "name": "column_order",
-      "type": "choice",
-      "label": {"en": "Column naming", "es": "Nombre de columnas"},
-      "description": {"en": "Order of the parts in the signal column names: feature_neuron = <feature>_<neuron> (e.g. Mean_7), neuron_feature = <neuron>_<feature> (e.g. 7_Mean). The feature name may contain any character except '_'", "es": "Orden de las partes en los nombres de las columnas de señal: feature_neuron = <característica>_<neurona> (p. ej. Mean_7), neuron_feature = <neurona>_<característica> (p. ej. 7_Mean). El nombre de la característica puede contener cualquier carácter excepto '_'"},
-      "options": ["feature_neuron", "neuron_feature"],
-      "default": "feature_neuron"
-    },
-    {
       "name": "metric",
       "type": "string",
       "label": {"en": "Metric", "es": "Métrica"},

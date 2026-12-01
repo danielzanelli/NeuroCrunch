@@ -14,11 +14,10 @@ matrix a drop-in replacement for the Pearson matrix: it shares the same [0, 1]
 scale, feeds ``connectivity_graph`` unchanged, and is thresholded later in the
 viewer rather than here.
 
-Column names carry a feature name and a neuron number joined by a single ``_``,
-in the order set by ``column_order``: ``<feature>_<neuron>`` (e.g. ``Mean_7``)
-or ``<neuron>_<feature>`` (e.g. ``7_Mean``). The feature may be a metric from
-generate_signals or any externally computed feature; it may hold any character
-except ``_``. The neuron number identifies the cell —
+Column names carry a feature name and a neuron number, e.g. ``Mean_7``,
+``7_Mean``, ``Mean7`` or ``Mean(7)``; the format is detected automatically.
+The feature may be a metric from generate_signals or any externally computed
+feature. The neuron number identifies the cell —
 because upstream steps (e.g. select_active) may drop cells, the numbers can skip
 values, but each metric is present for every kept neuron. Only the columns for
 the selected metric are used, and the resulting matrix is labelled by neuron
@@ -39,66 +38,115 @@ from __future__ import annotations
 
 import os
 import re
-from typing import Dict, List, Optional, Tuple
+from collections import Counter
+from typing import Dict, List, Tuple
 
 import numpy as np
 import pandas as pd
 
-# Column-parsing helpers (_parse_column/_detect_columns/_select_metric/_chunk_rows)
-# are duplicated verbatim in scripts/pearson_matrix/pearson_matrix.py. Each script
-# folder is self-contained (isolated namespace), so the copies are intentional —
-# keep the two in sync when editing.
-#
-# A column is "<feature>_<neuron>" (e.g. "Mean_7") or "<neuron>_<feature>"
-# (e.g. "7_Mean"), as set by column_order. The feature may hold any character
-# except "_", which separates the two parts.
-COLUMN_ORDERS = ("feature_neuron", "neuron_feature")
+# _select_metric/_chunk_rows are duplicated verbatim in
+# scripts/pearson_matrix/pearson_matrix.py; keep the two in sync when editing.
 
 # Above this neuron count the full heatmap image is skipped (the matrix CSV is
 # still written) to avoid a multi-gigabyte figure.
 _HEATMAP_MAX_NEURONS = 1500
 
 
-def _parse_column_order(value) -> str:
-    column_order = str(value or "feature_neuron").strip().lower()
-    if column_order not in COLUMN_ORDERS:
-        raise ValueError(
-            f"column_order must be one of {', '.join(COLUMN_ORDERS)} (got {value})."
-        )
-    return column_order
+# ---------------------------------------------------------------------------
+# Signal-column parsing
+# ---------------------------------------------------------------------------
+# Duplicated verbatim in als_filter, band_pass_filter, spike_analysis,
+# pearson_matrix, mutual_information, connectivity_graph and src/viewers.py
+# (select_active copies the metadata part); scripts run in isolated namespaces,
+# so keep the copies in sync.
+#
+# A signal column names a feature (metric) and a neuron number. The order is
+# detected automatically, and these forms are accepted:
+#   mean_7, 7_mean, Mean 7, cell-7, dF_F0_7  separator "_", " " or "-"
+#   Mean(7), Mean[7]                         ImageJ measurements by ROI number
+#   Mean7, IntDen12                          ImageJ/Fiji Multi Measure
+#   7                                        bare neuron number (metric "signal")
+# The feature must hold a non-digit character. When a name reads both ways
+# (e.g. "7_ch_2"), the order used by the rest of the file wins. "." is not a
+# separator, because pandas renames duplicate headers to "Mean.1", "Mean.2".
+# Metric names are matched case-insensitively and reported with their first
+# spelling. Metadata columns (frame, time_s, Slice, "Unnamed: 0", ...) are
+# ignored.
+
+_METADATA_COLUMNS = {"", "slice", "frame", "time", "time_s", "time (s)", "t", "timestamp", "index"}
+_UNNAMED_COLUMN = re.compile(r"unnamed: [0-9]+")
+_FEATURE = r"(.*[^0-9_\s-].*?)"
+_FEATURE_NEURON = re.compile(_FEATURE + r"[_\s-]+([0-9]+)")
+_NEURON_FEATURE = re.compile(r"([0-9]+)[_\s-]+" + _FEATURE)
+_BRACKETED = re.compile(_FEATURE + r"\s*[\(\[]([0-9]+)[\)\]]")
+_NO_SEPARATOR = re.compile(r"([A-Za-z%]+)([0-9]+)")
 
 
-def _parse_column(col, column_order: str) -> Optional[Tuple[str, int]]:
-    """Return ``(metric_name, neuron_number)`` for a column, or ``None``.
+def _column_name(column) -> str:
+    return str(column).replace(chr(0xFEFF), "").strip()
 
-    The metric name keeps its original casing. Non-signal columns such as
-    ``frame``, ``time_s`` or ``Slice`` don't match and are ignored.
+
+def _is_metadata_column(column) -> bool:
+    name = _column_name(column).lower()
+    return name in _METADATA_COLUMNS or _UNNAMED_COLUMN.fullmatch(name) is not None
+
+
+def _column_readings(column) -> List[Tuple[str, int, str]]:
+    """Every (metric, neuron, order) reading of a column name; [] if none."""
+    name = _column_name(column)
+    if _is_metadata_column(name):
+        return []
+    if name.isascii() and name.isdigit():
+        return [("signal", int(name), "")]
+    readings = []
+    m = _FEATURE_NEURON.fullmatch(name)
+    if m:
+        readings.append((m.group(1), int(m.group(2)), "feature_neuron"))
+    m = _NEURON_FEATURE.fullmatch(name)
+    if m:
+        readings.append((m.group(2), int(m.group(1)), "neuron_feature"))
+    if not readings:
+        m = _BRACKETED.fullmatch(name) or _NO_SEPARATOR.fullmatch(name)
+        if m:
+            readings.append((m.group(1), int(m.group(2)), "feature_neuron"))
+    return readings
+
+
+def detect_signal_columns(columns) -> Tuple[Dict[str, Tuple[str, int]], List[str]]:
+    """Split *columns* into signal columns and unrecognised ones.
+
+    Returns ``(signals, skipped)``: ``signals`` maps each signal column to
+    ``(metric, neuron)`` in column order; ``skipped`` lists the columns that are
+    neither signals nor metadata.
     """
-    parts = str(col).strip().split("_")
-    if len(parts) != 2:
-        return None
-    metric_name, neuron = parts if column_order == "feature_neuron" else parts[::-1]
-    if not metric_name or not (neuron.isascii() and neuron.isdigit()):
-        return None
-    return metric_name, int(neuron)
+    readings = {col: _column_readings(col) for col in columns}
+    votes = Counter(r[0][2] for r in readings.values() if len(r) == 1)
+    order = "neuron_feature" if votes["neuron_feature"] > votes["feature_neuron"] else "feature_neuron"
+
+    signals: Dict[str, Tuple[str, int]] = {}
+    skipped: List[str] = []
+    spelling: Dict[str, str] = {}
+    for col, options in readings.items():
+        if not options:
+            if not _is_metadata_column(col):
+                skipped.append(str(col))
+            continue
+        metric, neuron, _ = next((o for o in options if o[2] == order), options[0])
+        signals[col] = (spelling.setdefault(metric.lower(), metric), neuron)
+    return signals, skipped
 
 
-def _detect_columns(
-    columns, column_order: str
-) -> Tuple[Dict[str, List[Tuple[str, int]]], Dict[str, str]]:
-    """Group parseable columns by lower-cased metric token.
+def _detect_columns(columns) -> Tuple[Dict[str, List[Tuple[str, int]]], Dict[str, str]]:
+    """Group the signal columns by lower-cased metric token.
 
     Returns ``(by_token, display)`` where ``by_token[key]`` is the list of
     ``(col_name, neuron)`` for the metric and ``display[key]`` is the metric's
     original casing (first seen), used for filenames and titles.
     """
+    signals, _ = detect_signal_columns(columns)
     by_token: Dict[str, List[Tuple[str, int]]] = {}
     display: Dict[str, str] = {}
-    for col in columns:
-        parsed = _parse_column(col, column_order)
-        if parsed is None:
-            continue
-        metric_name, neuron = parsed
+    for col, (metric_name, neuron) in signals.items():
         key = metric_name.lower()
         by_token.setdefault(key, []).append((str(col), neuron))
         display.setdefault(key, metric_name)
@@ -118,8 +166,8 @@ def _select_metric(
     m = str(metric).strip().lower()
     if not by_token:
         raise ValueError(
-            "No columns of the form '<feature>_<neuron>' (e.g. 'Mean_7') or "
-            "'<neuron>_<feature>' (e.g. '7_Mean'), per column_order, were found in the CSV."
+            "No signal columns were found in the CSV. Expected names that join a "
+            "feature and a neuron number, e.g. 'Mean_7', '7_Mean', 'Mean7' or 'Mean(7)'."
         )
 
     if m in by_token:
@@ -283,7 +331,6 @@ def run(params):
     input_csv = params["input_csv"]
     output_dir = params["output_dir"]
     metric = str(params.get("metric", "Mean"))
-    column_order = _parse_column_order(params.get("column_order"))
     bins_param = params.get("bins", "auto")
 
     if not os.path.isfile(input_csv):
@@ -292,7 +339,7 @@ def run(params):
 
     print(f"Reading columns: {os.path.basename(input_csv)}")
     header = pd.read_csv(input_csv, nrows=0)
-    by_token, display = _detect_columns(header.columns, column_order)
+    by_token, display = _detect_columns(header.columns)
     if by_token:
         summary = ", ".join(
             f"{display[t]} ({len(by_token[t])})" for t in sorted(by_token)
@@ -372,7 +419,6 @@ if __name__ == "__main__":
     parser.add_argument("--input_csv", required=True)
     parser.add_argument("--output_dir", required=True)
     parser.add_argument("--metric", default="Mean")
-    parser.add_argument("--column_order", choices=COLUMN_ORDERS, default="feature_neuron")
     parser.add_argument("--bins", default="auto")
     args = parser.parse_args()
     print(run(vars(args)))

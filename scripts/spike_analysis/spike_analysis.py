@@ -17,6 +17,11 @@ not quantised to the frame grid. ``end - start`` is therefore the FWHM, and the
 area under the curve is integrated over that same window so every row's area
 matches its own start/end times.
 
+Each spike also gets a 10–90% rise time (from 10% to 90% of its amplitude above
+baseline, before the peak) and a 90–10% decay time (from 90% back down to 10%,
+after the peak), with the same interpolated crossings. They are left empty when
+a flank never returns to 10% before the recording edge or the next spike.
+
 One spike is reported per run above the detection threshold, so two spikes that
 never drop back below it — a doublet on a shared plateau — are measured as a
 single spike at the higher of the two. Lowering ``threshold_std`` separates them
@@ -36,8 +41,10 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
+from collections import Counter
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 import numpy as np
 import pandas as pd
@@ -48,74 +55,100 @@ except ImportError:  # pragma: no cover - read_roi is a bundled dependency
     read_roi = None
 
 
-# Scripts run in isolated namespaces, so the column-parsing helpers (from
-# band_pass_filter) and the ROI helpers (from connectivity_graph) are duplicated
-# here rather than imported. This is the house convention.
+# Scripts run in isolated namespaces, so the column-parsing helpers and the ROI
+# helpers (from connectivity_graph) are duplicated here rather than imported.
+# This is the house convention.
 
 
 # ---------------------------------------------------------------------------
 # Column parsing
 # ---------------------------------------------------------------------------
 
-IGNORED_COLUMNS = {"", "Slice", "frame", "time_s", "time"}
+# Duplicated verbatim in als_filter, band_pass_filter, spike_analysis,
+# pearson_matrix, mutual_information, connectivity_graph and src/viewers.py
+# (select_active copies the metadata part); scripts run in isolated namespaces,
+# so keep the copies in sync.
+#
+# A signal column names a feature (metric) and a neuron number. The order is
+# detected automatically, and these forms are accepted:
+#   mean_7, 7_mean, Mean 7, cell-7, dF_F0_7  separator "_", " " or "-"
+#   Mean(7), Mean[7]                         ImageJ measurements by ROI number
+#   Mean7, IntDen12                          ImageJ/Fiji Multi Measure
+#   7                                        bare neuron number (metric "signal")
+# The feature must hold a non-digit character. When a name reads both ways
+# (e.g. "7_ch_2"), the order used by the rest of the file wins. "." is not a
+# separator, because pandas renames duplicate headers to "Mean.1", "Mean.2".
+# Metric names are matched case-insensitively and reported with their first
+# spelling. Metadata columns (frame, time_s, Slice, "Unnamed: 0", ...) are
+# ignored.
+
+_METADATA_COLUMNS = {"", "slice", "frame", "time", "time_s", "time (s)", "t", "timestamp", "index"}
+_UNNAMED_COLUMN = re.compile(r"unnamed: [0-9]+")
+_FEATURE = r"(.*[^0-9_\s-].*?)"
+_FEATURE_NEURON = re.compile(_FEATURE + r"[_\s-]+([0-9]+)")
+_NEURON_FEATURE = re.compile(r"([0-9]+)[_\s-]+" + _FEATURE)
+_BRACKETED = re.compile(_FEATURE + r"\s*[\(\[]([0-9]+)[\)\]]")
+_NO_SEPARATOR = re.compile(r"([A-Za-z%]+)([0-9]+)")
 
 
-def _is_ignored_column(column: str) -> bool:
-    return str(column).strip() in IGNORED_COLUMNS
+def _column_name(column) -> str:
+    return str(column).replace(chr(0xFEFF), "").strip()
 
 
-# Signal columns are "<feature>_<neuron>" (e.g. "Mean_7", "dF/F0_7") or
-# "<neuron>_<feature>" (e.g. "7_Mean"), as set by the column_order parameter.
-# The feature name may hold any character except "_", which separates the parts.
-COLUMN_ORDERS = ("feature_neuron", "neuron_feature")
+def _is_metadata_column(column) -> bool:
+    name = _column_name(column).lower()
+    return name in _METADATA_COLUMNS or _UNNAMED_COLUMN.fullmatch(name) is not None
 
 
-def parse_column_order(value: Any) -> str:
-    column_order = str(value or "feature_neuron").strip().lower()
-    if column_order not in COLUMN_ORDERS:
-        raise ValueError(
-            f"column_order must be one of {', '.join(COLUMN_ORDERS)} (got {value})."
-        )
-    return column_order
+def _column_readings(column) -> List[Tuple[str, int, str]]:
+    """Every (metric, neuron, order) reading of a column name; [] if none."""
+    name = _column_name(column)
+    if _is_metadata_column(name):
+        return []
+    if name.isascii() and name.isdigit():
+        return [("signal", int(name), "")]
+    readings = []
+    m = _FEATURE_NEURON.fullmatch(name)
+    if m:
+        readings.append((m.group(1), int(m.group(2)), "feature_neuron"))
+    m = _NEURON_FEATURE.fullmatch(name)
+    if m:
+        readings.append((m.group(2), int(m.group(1)), "neuron_feature"))
+    if not readings:
+        m = _BRACKETED.fullmatch(name) or _NO_SEPARATOR.fullmatch(name)
+        if m:
+            readings.append((m.group(1), int(m.group(2)), "feature_neuron"))
+    return readings
 
 
-def split_metric_and_index(column: str, column_order: str) -> Tuple[str, int]:
-    parts = str(column).strip().split("_")
-    if len(parts) == 2:
-        metric_name, index = parts if column_order == "feature_neuron" else parts[::-1]
-        if metric_name and index.isascii() and index.isdigit():
-            return metric_name, int(index)
+def detect_signal_columns(columns) -> Tuple[Dict[str, Tuple[str, int]], List[str]]:
+    """Split *columns* into signal columns and unrecognised ones.
 
-    expected = "<feature>_<neuron>" if column_order == "feature_neuron" else "<neuron>_<feature>"
-    raise ValueError(f"Column name '{column}' does not match the pattern '{expected}'")
+    Returns ``(signals, skipped)``: ``signals`` maps each signal column to
+    ``(metric, neuron)`` in column order; ``skipped`` lists the columns that are
+    neither signals nor metadata.
+    """
+    readings = {col: _column_readings(col) for col in columns}
+    votes = Counter(r[0][2] for r in readings.values() if len(r) == 1)
+    order = "neuron_feature" if votes["neuron_feature"] > votes["feature_neuron"] else "feature_neuron"
 
-
-def _iter_signal_columns(columns: Iterable[str], column_order: str) -> Tuple[List[str], List[str]]:
-    signal_columns: List[str] = []
-    skipped_columns: List[str] = []
-
-    for col in columns:
-        if _is_ignored_column(col):
+    signals: Dict[str, Tuple[str, int]] = {}
+    skipped: List[str] = []
+    spelling: Dict[str, str] = {}
+    for col, options in readings.items():
+        if not options:
+            if not _is_metadata_column(col):
+                skipped.append(str(col))
             continue
-        try:
-            split_metric_and_index(col, column_order)
-            signal_columns.append(col)
-        except ValueError:
-            skipped_columns.append(col)
-
-    return signal_columns, skipped_columns
+        metric, neuron, _ = next((o for o in options if o[2] == order), options[0])
+        signals[col] = (spelling.setdefault(metric.lower(), metric), neuron)
+    return signals, skipped
 
 
-def get_metrics_and_indices(df: pd.DataFrame, column_order: str) -> Tuple[List[str], List[int]]:
-    metrics: Set[str] = set()
-    indices: Set[int] = set()
-
-    signal_columns, _ = _iter_signal_columns(df.columns, column_order)
-    for col in signal_columns:
-        metric, idx = split_metric_and_index(col, column_order)
-        metrics.add(metric)
-        indices.add(idx)
-
+def get_metrics_and_indices(df: pd.DataFrame) -> Tuple[List[str], List[int]]:
+    signals, _ = detect_signal_columns(df.columns)
+    metrics = {metric for metric, _ in signals.values()}
+    indices = {idx for _, idx in signals.values()}
     return sorted(metrics), sorted(indices)
 
 
@@ -141,21 +174,12 @@ def parse_metrics_param(metrics_param: str | None, available_metrics: Sequence[s
     return [available_by_lower[m.lower()] for m in requested]
 
 
-def build_target_columns(
-    df: pd.DataFrame, selected_metrics: Iterable[str], column_order: str
-) -> List[str]:
+def build_target_columns(df: pd.DataFrame, selected_metrics: Iterable[str]) -> List[str]:
     metric_set = set(selected_metrics)
-    target_cols: List[str] = []
-
-    signal_columns, _ = _iter_signal_columns(df.columns, column_order)
-    for col in signal_columns:
-        metric, _ = split_metric_and_index(col, column_order)
-        if metric in metric_set:
-            target_cols.append(col)
-
+    signals, _ = detect_signal_columns(df.columns)
+    target_cols = [col for col, (metric, _) in signals.items() if metric in metric_set]
     if not target_cols:
         raise ValueError("No columns found for the selected metrics.")
-
     return target_cols
 
 
@@ -198,29 +222,21 @@ def _load_roi_centroids(roi_zip: str) -> Tuple[List[str], List[Optional[Tuple[fl
 
 
 def _map_columns_to_rois(
-    columns: Sequence[str], n_rois: int, column_order: str
+    neurons: Sequence[int], n_rois: int
 ) -> Tuple[List[Optional[int]], str]:
-    """Map each signal column to a 0-based ROI index.
+    """Map each signal column, given by its neuron number, to a 0-based ROI index.
 
-    *Indexed* — the neuron number carried by the column name (``Mean_7`` or
-    ``7_Mean``, per ``column_order``, means ROI 7) used as a 1-based ROI index. This survives
-    ``select_active`` dropping cells, since a surviving column keeps its original
-    number, and it maps several metrics of the same cell to the same ROI.
+    *Indexed* — the neuron number carried by the column name (``Mean_7``,
+    ``7_Mean``, ``Mean7``, ... means ROI 7) used as a 1-based ROI index. This
+    survives ``select_active`` dropping cells, since a surviving column keeps its
+    original number, and it maps several metrics of the same cell to the same ROI.
 
     *Positional* — otherwise column *i* falls back to ROI *i*.
     """
-    parsed: List[Optional[int]] = []
-    for col in columns:
-        try:
-            _, idx = split_metric_and_index(str(col), column_order)
-        except ValueError:
-            idx = None
-        parsed.append(idx)
+    if neurons and all(1 <= n <= n_rois for n in neurons):
+        return [n - 1 for n in neurons], "indexed"
 
-    if parsed and all(p is not None and 1 <= p <= n_rois for p in parsed):
-        return [p - 1 for p in parsed], "indexed"
-
-    return [i if i < n_rois else None for i in range(len(columns))], "positional"
+    return [i if i < n_rois else None for i in range(len(neurons))], "positional"
 
 
 # ---------------------------------------------------------------------------
@@ -326,6 +342,30 @@ def _cross_time(t: np.ndarray, y: np.ndarray, a: int, b: int, level: float) -> f
     return float(t[a] + frac * (t[b] - t[a]))
 
 
+def _flank_index(y: np.ndarray, apex: int, stop: int, level: float) -> Optional[int]:
+    """First sample at or below ``level`` walking from the apex towards ``stop``."""
+    step = -1 if stop < apex else 1
+    for i in range(apex, stop + step, step):
+        if y[i] <= level:
+            return i
+    return None
+
+
+def _flank_times(
+    y: np.ndarray, t: np.ndarray, apex: int, stop: int, baseline: float, amplitude: float
+) -> Optional[Tuple[float, float]]:
+    """Crossing times of 10% and 90% of the amplitude on one flank, as (t10, t90)."""
+    step = -1 if stop < apex else 1
+    times = []
+    for fraction in (0.1, 0.9):
+        level = baseline + fraction * amplitude
+        i = _flank_index(y, apex, stop, level)
+        if i is None:
+            return None
+        times.append(_cross_time(t, y, i, i - step, level))
+    return times[0], times[1]
+
+
 def _measure_spike(
     y: np.ndarray,
     t: np.ndarray,
@@ -346,25 +386,23 @@ def _measure_spike(
     amplitude = float(y[apex] - baseline)
     half_level = baseline + height_fraction * amplitude
 
-    # Rising flank: last sample at or below the half level before the apex.
-    j = None
-    for i in range(apex, left - 1, -1):
-        if y[i] <= half_level:
-            j = i
-            break
-
-    # Falling flank: first sample at or below the half level after the apex.
-    k = None
-    for i in range(apex, right + 1):
-        if y[i] <= half_level:
-            k = i
-            break
-
+    j = _flank_index(y, apex, left, half_level)
+    k = _flank_index(y, apex, right, half_level)
     if j is None or k is None:
         return None
 
     start_s = _cross_time(t, y, j, j + 1, half_level)
     end_s = _cross_time(t, y, k - 1, k, half_level)
+
+    # 10%-90% rise and 90%-10% decay times. NaN when a flank never drops to
+    # 10% of the amplitude within its search bound (edge or neighbour spike).
+    rise_s = decay_s = float("nan")
+    t_rise = _flank_times(y, t, apex, left, baseline, amplitude)
+    if t_rise is not None:
+        rise_s = t_rise[1] - t_rise[0]
+    t_decay = _flank_times(y, t, apex, right, baseline, amplitude)
+    if t_decay is not None:
+        decay_s = t_decay[0] - t_decay[1]
 
     # Area over exactly the reported window, with the interpolated crossings
     # spliced in as endpoints so the area matches the reported start/end times.
@@ -379,6 +417,8 @@ def _measure_spike(
         "spike_time_s": float(t[apex]),
         "max_height": amplitude,
         "auc": auc,
+        "rise_time_s": rise_s,
+        "decay_time_s": decay_s,
         # Sample span and level of the window, for the calibration preview.
         "lo_idx": j,
         "hi_idx": k,
@@ -437,6 +477,8 @@ OUTPUT_COLUMNS = [
     "spike_time_s",
     "max_height",
     "auc",
+    "rise_time_s",
+    "decay_time_s",
     "x",
     "y",
 ]
@@ -457,7 +499,6 @@ def main(params: Dict[str, Any]) -> Dict[str, Any]:
     roi_zip_param = str(params.get("roi_zip") or "").strip()
     roi_zip = os.path.abspath(os.path.normpath(roi_zip_param)) if roi_zip_param else None
     output_dir = os.path.abspath(os.path.normpath(params["output_dir"]))
-    column_order = parse_column_order(params.get("column_order"))
 
     threshold_std = float(params.get("threshold_std", 3.0))
     height_fraction = float(params.get("height_fraction", 0.5))
@@ -484,15 +525,15 @@ def main(params: Dict[str, Any]) -> Dict[str, Any]:
     if df.shape[0] < 3:
         raise ValueError("The input CSV needs at least 3 rows to measure a spike.")
 
-    signal_columns, skipped_columns = _iter_signal_columns(df.columns, column_order)
+    signal_columns, skipped_columns = detect_signal_columns(df.columns)
     if skipped_columns:
         print("Skipping unsupported columns (no signal pattern): " + ", ".join(skipped_columns))
     if not signal_columns:
         raise ValueError("No signal columns found in the input CSV.")
 
-    available_metrics, _ = get_metrics_and_indices(df, column_order)
+    available_metrics, _ = get_metrics_and_indices(df)
     selected_metrics = parse_metrics_param(params.get("metrics"), available_metrics)
-    target_columns = build_target_columns(df, selected_metrics, column_order)
+    target_columns = build_target_columns(df, selected_metrics)
 
     print(f"Available metrics: {', '.join(available_metrics)}")
     print(f"Selected metrics: {', '.join(selected_metrics)}")
@@ -522,7 +563,8 @@ def main(params: Dict[str, Any]) -> Dict[str, Any]:
         print(f"Reading ROIs: {os.path.basename(roi_zip)}")
         roi_names, roi_centroids = _load_roi_centroids(roi_zip)
         print(f"  {len(roi_names)} ROI(s)")
-        mapping, strategy = _map_columns_to_rois(target_columns, len(roi_names), column_order)
+        neurons = [signal_columns[col][1] for col in target_columns]
+        mapping, strategy = _map_columns_to_rois(neurons, len(roi_names))
         print(f"  Signal -> ROI mapping: {strategy}")
     else:
         print("No ROI file given: the spikes table will have no x/y columns.")
@@ -677,7 +719,6 @@ if __name__ == "__main__":
     parser.add_argument("--input_csv", type=str)
     parser.add_argument("--roi_zip", type=str)
     parser.add_argument("--output_dir", type=str)
-    parser.add_argument("--column_order", choices=COLUMN_ORDERS, default="feature_neuron")
     parser.add_argument("--metrics", type=str, default="Mean")
 
     parser.add_argument("--threshold_std", type=float, default=3.0)
@@ -712,7 +753,6 @@ if __name__ == "__main__":
             "input_csv": args.input_csv,
             "roi_zip": args.roi_zip,
             "output_dir": args.output_dir,
-            "column_order": args.column_order,
             "metrics": args.metrics,
             "threshold_std": args.threshold_std,
             "height_fraction": args.height_fraction,

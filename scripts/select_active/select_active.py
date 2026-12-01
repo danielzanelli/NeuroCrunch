@@ -21,18 +21,31 @@ Contract: see README.md > "<script_name>.py — execution contract".
 from __future__ import annotations
 
 import os
+import re
+
 import numpy as np
 import pandas as pd
 
-# Metadata columns that are not cell signals (kept as-is).
-IGNORED_COLUMNS = {"", "Slice", "frame", "time_s", "time"}
+# Metadata columns that are not cell signals (kept as-is). Copied from the
+# signal-column parser shared by the other scripts — keep in sync.
+_METADATA_COLUMNS = {"", "slice", "frame", "time", "time_s", "time (s)", "t", "timestamp", "index"}
+_UNNAMED_COLUMN = re.compile(r"unnamed: [0-9]+")
+
+
+def _column_name(column) -> str:
+    return str(column).replace(chr(0xFEFF), "").strip()
+
+
+def _is_metadata_column(column) -> bool:
+    name = _column_name(column).lower()
+    return name in _METADATA_COLUMNS or _UNNAMED_COLUMN.fullmatch(name) is not None
 
 
 def _signal_columns(df: pd.DataFrame):
     """Return the signal columns: numeric and not metadata."""
     cols = []
     for col in df.columns:
-        if str(col).strip() in IGNORED_COLUMNS:
+        if _is_metadata_column(col):
             continue
         if pd.api.types.is_numeric_dtype(df[col]):
             cols.append(col)

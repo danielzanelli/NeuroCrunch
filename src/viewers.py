@@ -12,6 +12,8 @@ import os
 import re
 import struct
 import zipfile
+from collections import Counter
+from typing import Dict, List, Tuple
 
 import numpy as np
 import pandas as pd
@@ -304,6 +306,90 @@ class TableViewer(BaseViewer):
         self.table.setModel(_DataFrameModel(frames[index], self.table))
         if old is not None:
             old.deleteLater()
+
+
+# ---------------------------------------------------------------------------
+# Signal-column parsing
+# ---------------------------------------------------------------------------
+# Duplicated verbatim in als_filter, band_pass_filter, spike_analysis,
+# pearson_matrix, mutual_information, connectivity_graph and src/viewers.py
+# (select_active copies the metadata part); scripts run in isolated namespaces,
+# so keep the copies in sync.
+#
+# A signal column names a feature (metric) and a neuron number. The order is
+# detected automatically, and these forms are accepted:
+#   mean_7, 7_mean, Mean 7, cell-7, dF_F0_7  separator "_", " " or "-"
+#   Mean(7), Mean[7]                         ImageJ measurements by ROI number
+#   Mean7, IntDen12                          ImageJ/Fiji Multi Measure
+#   7                                        bare neuron number (metric "signal")
+# The feature must hold a non-digit character. When a name reads both ways
+# (e.g. "7_ch_2"), the order used by the rest of the file wins. "." is not a
+# separator, because pandas renames duplicate headers to "Mean.1", "Mean.2".
+# Metric names are matched case-insensitively and reported with their first
+# spelling. Metadata columns (frame, time_s, Slice, "Unnamed: 0", ...) are
+# ignored.
+
+_METADATA_COLUMNS = {"", "slice", "frame", "time", "time_s", "time (s)", "t", "timestamp", "index"}
+_UNNAMED_COLUMN = re.compile(r"unnamed: [0-9]+")
+_FEATURE = r"(.*[^0-9_\s-].*?)"
+_FEATURE_NEURON = re.compile(_FEATURE + r"[_\s-]+([0-9]+)")
+_NEURON_FEATURE = re.compile(r"([0-9]+)[_\s-]+" + _FEATURE)
+_BRACKETED = re.compile(_FEATURE + r"\s*[\(\[]([0-9]+)[\)\]]")
+_NO_SEPARATOR = re.compile(r"([A-Za-z%]+)([0-9]+)")
+
+
+def _column_name(column) -> str:
+    return str(column).replace(chr(0xFEFF), "").strip()
+
+
+def _is_metadata_column(column) -> bool:
+    name = _column_name(column).lower()
+    return name in _METADATA_COLUMNS or _UNNAMED_COLUMN.fullmatch(name) is not None
+
+
+def _column_readings(column) -> List[Tuple[str, int, str]]:
+    """Every (metric, neuron, order) reading of a column name; [] if none."""
+    name = _column_name(column)
+    if _is_metadata_column(name):
+        return []
+    if name.isascii() and name.isdigit():
+        return [("signal", int(name), "")]
+    readings = []
+    m = _FEATURE_NEURON.fullmatch(name)
+    if m:
+        readings.append((m.group(1), int(m.group(2)), "feature_neuron"))
+    m = _NEURON_FEATURE.fullmatch(name)
+    if m:
+        readings.append((m.group(2), int(m.group(1)), "neuron_feature"))
+    if not readings:
+        m = _BRACKETED.fullmatch(name) or _NO_SEPARATOR.fullmatch(name)
+        if m:
+            readings.append((m.group(1), int(m.group(2)), "feature_neuron"))
+    return readings
+
+
+def detect_signal_columns(columns) -> Tuple[Dict[str, Tuple[str, int]], List[str]]:
+    """Split *columns* into signal columns and unrecognised ones.
+
+    Returns ``(signals, skipped)``: ``signals`` maps each signal column to
+    ``(metric, neuron)`` in column order; ``skipped`` lists the columns that are
+    neither signals nor metadata.
+    """
+    readings = {col: _column_readings(col) for col in columns}
+    votes = Counter(r[0][2] for r in readings.values() if len(r) == 1)
+    order = "neuron_feature" if votes["neuron_feature"] > votes["feature_neuron"] else "feature_neuron"
+
+    signals: Dict[str, Tuple[str, int]] = {}
+    skipped: List[str] = []
+    spelling: Dict[str, str] = {}
+    for col, options in readings.items():
+        if not options:
+            if not _is_metadata_column(col):
+                skipped.append(str(col))
+            continue
+        metric, neuron, _ = next((o for o in options if o[2] == order), options[0])
+        signals[col] = (spelling.setdefault(metric.lower(), metric), neuron)
+    return signals, skipped
 
 
 class _PreviewWorker(QThread):
@@ -643,38 +729,16 @@ class PlotViewer(BaseViewer):
     def _parse_signal_columns(self):
         """Map column names to (metric, neuron-id) pairs.
 
-        Signal columns are '<feature>_<idx>' (e.g. ``Mean_123``) or
-        '<idx>_<feature>' (e.g. ``667_Max``); the feature may hold any character
-        except '_'. The scripts take the order as a parameter, but the viewer
-        has none, so it uses whichever order matches more columns in the file.
+        Uses the same parser as the scripts (``detect_signal_columns``), so
+        ``Mean_123``, ``667_Max``, ``Mean7``, ``Mean(7)`` etc. are recognised.
         Fills ``self._signal_col_by_key`` with {(metric, idx): column_name} and
-        returns (sorted metric names, sorted neuron ids). Columns matching
-        neither pattern (``frame``, ``time_s``, ...) are ignored.
+        returns (sorted metric names, sorted neuron ids). Non-signal columns
+        (``frame``, ``time_s``, ...) are ignored.
         """
-        def is_index(s):
-            return s.isascii() and s.isdigit()
-
-        pairs = []
-        for col in self.data.columns:
-            parts = str(col).strip().split('_')
-            if len(parts) == 2 and all(parts):
-                pairs.append((col, parts[0], parts[1]))
-
-        feature_first = sum(1 for _, _, b in pairs if is_index(b))
-        index_first = sum(1 for _, a, _ in pairs if is_index(a))
-
-        col_by_key = {}
-        metrics = set()
-        neurons = set()
-        for col, a, b in pairs:
-            metric, idx = (a, b) if feature_first >= index_first else (b, a)
-            if not is_index(idx):
-                continue
-            idx = int(idx)
-            col_by_key[(metric, idx)] = col
-            metrics.add(metric)
-            neurons.add(idx)
-        self._signal_col_by_key = col_by_key
+        signals, _ = detect_signal_columns(self.data.columns)
+        self._signal_col_by_key = {key: col for col, key in signals.items()}
+        metrics = {metric for metric, _ in signals.values()}
+        neurons = {idx for _, idx in signals.values()}
         return sorted(metrics), sorted(neurons)
 
     def plot_data(self):

@@ -89,10 +89,12 @@ def _map_labels_to_rois(labels: List[str], n_rois: int) -> Tuple[List[Optional[i
 
     Two strategies, in order of preference:
 
-    1. *Indexed* — when every label starts with an integer (e.g. the neuron
-       numbers pearson_matrix writes) that lands inside ``1..n_rois``, use that integer
-       as a 1-based ROI index. This survives ``select_active`` dropping cells,
-       because the surviving column keeps its original neuron number.
+    1. *Indexed* — when every label holds exactly one integer (the neuron
+       numbers pearson_matrix writes, or external labels such as ``Mean_7``,
+       ``7_Mean``, ``cell 7`` or ``Mean(7)``) that lands inside ``1..n_rois``,
+       use that integer as a 1-based ROI index. This survives ``select_active``
+       dropping cells, because the surviving column keeps its original neuron
+       number.
     2. *Positional* — otherwise fall back to row *i* ↔ ROI *i*, honouring the
        contract that the first ROI is the first row/column of the matrix.
 
@@ -101,7 +103,7 @@ def _map_labels_to_rois(labels: List[str], n_rois: int) -> Tuple[List[Optional[i
     """
     parsed: List[Optional[int]] = []
     for lab in labels:
-        m = re.match(r"^\s*(\d+)", str(lab))
+        m = re.fullmatch(r"[^0-9]*([0-9]+)[^0-9]*", str(lab))
         parsed.append(int(m.group(1)) if m else None)
 
     if all(p is not None and 1 <= p <= n_rois for p in parsed):
